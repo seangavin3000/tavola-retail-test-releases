@@ -1,0 +1,54 @@
+name: Publish verified Retail Test release
+on:
+  push:
+    branches: ['delivery/*']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: publish-retail-test
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'seangavin3000/tavola-retail-test-releases' && startsWith(github.ref, 'refs/heads/delivery/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - name: Verify signed release and reassemble installer
+        run: |
+          node <<'NODE'
+          const fs=require('node:fs'),crypto=require('node:crypto'),assert=require('node:assert/strict')
+          const {payload,signature}=JSON.parse(fs.readFileSync('retail-test.json'))
+          const key=crypto.createPublicKey({key:Buffer.from('MCowBQYDK2VwAyEA1XVY/+Ag7ZQvWttiODaYiDkXVUleYBgVUd5zb5CdSv8=','base64'),format:'der',type:'spki'})
+          assert(crypto.verify(null,Buffer.from(payload),key,Buffer.from(signature,'base64')))
+          const {file,version,channel,size,sha256}=JSON.parse(payload)
+          assert.match(version,/^0\.1\.[1-9]\d{0,4}$/)
+          assert.equal(process.env.GITHUB_REF_NAME,'delivery/v'+version)
+          assert.equal(file,'Tavola-Retail-Test-'+version+'-Setup.exe')
+          assert.equal(channel,'com.tavola.retailpos.localtest/win-x64')
+          const bytes=Buffer.concat(fs.readdirSync('.').filter(p=>/^part-\d\d$/.test(p)).sort().map(f=>fs.readFileSync(f)))
+          assert.equal(bytes.length,size)
+          assert.equal(crypto.createHash('sha256').update(bytes).digest('hex'),sha256)
+          fs.writeFileSync(file,bytes,{flag:'wx'})
+          fs.writeFileSync('SHA256SUMS',sha256+'  '+file+'\n')
+          fs.appendFileSync(process.env.GITHUB_ENV,'VERSION='+version+'\nINSTALLER='+file+'\n')
+          NODE
+      - name: Publish complete release and retire temporary delivery branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          latest=$(gh release list --exclude-drafts --exclude-pre-releases --json tagName --jq '.[].tagName' | sort -V | tail -1)
+          if [[ -n "$latest" && "$(printf '%s\n' "$tag" "$latest" | sort -V | tail -1)" != "$tag" ]]; then exit 1; fi
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --target main --title "Tavola Retail Test $VERSION" --draft --notes "Windows x64 test register. Simulated transactions only. The update manifest is signed. The Windows installer has no Authenticode certificate."
+          fi
+          if [[ "$(gh release view "$tag" --json isDraft --jq .isDraft)" == true ]]; then
+            gh release upload "$tag" "$INSTALLER" SHA256SUMS retail-test.json --clobber
+            gh release edit "$tag" --draft=false --latest
+          fi
+          git push origin --delete "$GITHUB_REF_NAME"
